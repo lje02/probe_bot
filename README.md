@@ -30,6 +30,8 @@ probe-bot/
 ├── .env.example     # 环境变量模板
 └── README.md        # 部署与使用说明
 ```
+## git安装
+sudo apt install git-all
 ## 进入相关目录(可自定）
 cd /opt
 ## 克隆仓库
