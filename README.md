@@ -26,9 +26,27 @@ probe-bot/
 ├── agent.ts         # Agent (采集本机 CPU/内存/磁盘/网络并上报)
 ├── package.json     # npm 脚本与依赖配置
 ├── tsconfig.json    # TypeScript 编译配置
+├── setup.sh         # 一键安装配置与 Node.js 22 安全更新脚本
 ├── .env.example     # 环境变量模板
 └── README.md        # 部署与使用说明
 ```
+
+## 一键安装配置与 Node 安全更新脚本 (`setup.sh`)
+
+项目提供统一脚本 `setup.sh`，支持服务端安装、Agent 安装、Node.js 22 LTS 安全更新与日常服务管理：
+
+```bash
+sudo bash setup.sh              # 打开交互式管理菜单
+sudo bash setup.sh server       # 一键安装并配置服务端 (probe-server)
+sudo bash setup.sh agent        # 一键安装并配置 Agent 端 (probe-agent)
+sudo bash setup.sh update-node  # 更新 Node.js 22 安全补丁 + npm audit 审计 + 重启服务
+sudo bash setup.sh status       # 查看运行状态
+sudo bash setup.sh logs         # 查看实时日志
+```
+
+- 自动检测并安装/升级 Node.js 22+（支持 Debian/Ubuntu `apt`、RHEL/Rocky/Alma/Fedora `dnf`/`yum`、Alpine `apk`）。
+- 自动创建专用低权限系统用户 `probe-bot` 运行服务，并将 `.env` 权限设为 `600`。
+- 服务端默认绑定 `127.0.0.1:3000` 并自动生成 64 位随机 `PROBE_AUTH_TOKEN`；Agent 端在公网模式下强制校验 `https://`。
 
 ## 第一步：创建 Telegram Bot（可选）
 
@@ -39,7 +57,7 @@ probe-bot/
 
 ## 第二步：配置环境变量
 
-复制 `.env.example` 为 `.env`（或直接在部署平台的环境变量中配置）：
+复制 `.env.example` 为 `.env`（或使用 `sudo bash setup.sh server` / `agent` 交互生成）：
 
 ```bash
 cp .env.example .env
@@ -93,9 +111,23 @@ cp .env.example .env
 
 ### 方式 B：自有 Linux 服务器 / VPS 部署
 
+推荐使用一键脚本安装：
+
 ```bash
 git clone https://github.com/lje02/probe-bot.git
 cd probe-bot
+sudo bash setup.sh server
+```
+
+如需定期升级 Node.js 安全补丁并审计依赖：
+
+```bash
+sudo bash setup.sh update-node
+```
+
+或手动配置：
+
+```bash
 npm install
 npm run build
 chmod 600 .env
@@ -114,13 +146,15 @@ sudo chown -R probe-bot:probe-bot /opt/probe-bot
 # /etc/systemd/system/probe-server.service
 [Unit]
 Description=Probe Bot Server (Node.js)
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=probe-bot
 Group=probe-bot
 WorkingDirectory=/opt/probe-bot
+EnvironmentFile=/opt/probe-bot/.env
 ExecStart=/usr/local/bin/node /opt/probe-bot/server.ts
 Restart=always
 RestartSec=5
@@ -128,6 +162,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ReadOnlyPaths=/opt/probe-bot
+CapabilityBoundingSet=
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=20%
@@ -167,10 +203,17 @@ server {
 
 ## 第四步：在被监控服务器上部署 Agent
 
-在每台被监控机器上安装 Node.js 22+ 并拉取代码：
+推荐使用一键脚本安装（自动检测/升级 Node.js 22+、交互生成 `.env` 并配置低权限 systemd 服务）：
+
+```bash
+sudo bash setup.sh agent
+```
+
+或手动安装配置：
 
 ```bash
 npm install
+chmod 600 .env
 ```
 
 配置 `.env`（示例）：
@@ -200,14 +243,24 @@ npm run agent
 # /etc/systemd/system/probe-agent.service
 [Unit]
 Description=Probe Bot Agent (Node.js)
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+User=probe-bot
+Group=probe-bot
 WorkingDirectory=/opt/probe-bot
-ExecStart=/opt/probe-bot/node_modules/.bin/tsx /opt/probe-bot/agent.ts
+EnvironmentFile=/opt/probe-bot/.env
+ExecStart=/usr/local/bin/node /opt/probe-bot/agent.ts
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/probe-bot /proc
+CapabilityBoundingSet=
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=5%
