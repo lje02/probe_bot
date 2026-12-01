@@ -114,7 +114,7 @@ cp .env.example .env
 推荐使用一键脚本安装：
 
 ```bash
-git clone https://github.com/lje02/probe-bot.git
+git clone https://github.com/lje02/remove.git
 cd probe-bot
 sudo bash setup.sh server
 ```
