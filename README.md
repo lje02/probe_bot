@@ -30,7 +30,14 @@ probe-bot/
 ├── .env.example     # 环境变量模板
 └── README.md        # 部署与使用说明
 ```
-
+## 进入相关目录(可自定）
+cd /opt
+## 克隆仓库
+git clone https://github.com/lje02/remove.git
+## 进入仓库目录
+cd /opt/remove
+## 运行安装脚本
+sudo bash setup.sh
 ## 一键安装配置与 Node 安全更新脚本 (`setup.sh`)
 
 项目提供统一脚本 `setup.sh`，支持服务端安装、Agent 安装、Node.js 22 LTS 安全更新与日常服务管理：
