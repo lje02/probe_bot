@@ -1,0 +1,24 @@
+{
+  "name": "probe-bot",
+  "version": "1.0.0",
+  "description": "Multi-node server probe monitoring server and Telegram bot (migrated from Python to Node.js/TypeScript)",
+  "type": "module",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "node server.ts",
+    "agent": "tsx agent.ts",
+    "build": "tsc",
+    "start": "node server.ts",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
