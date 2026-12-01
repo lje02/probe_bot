@@ -11,23 +11,47 @@ function requireEnv(name: string): string {
   return val;
 }
 
+const NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
 const SERVER_URL = requireEnv("PROBE_SERVER_URL");
 const AUTH_TOKEN = requireEnv("PROBE_AUTH_TOKEN");
 const NODE_ID = requireEnv("PROBE_NODE_ID");
-const NODE_NAME = (process.env.PROBE_NODE_NAME ?? "").trim() || NODE_ID;
-const REPORT_INTERVAL_SEC =
-  Number.parseInt(process.env.PROBE_REPORT_INTERVAL_SEC ?? "5", 10) || 5;
-const REFRESH_CHECK_INTERVAL_SEC =
-  Number.parseInt(process.env.PROBE_REFRESH_CHECK_INTERVAL_SEC ?? "3", 10) || 3;
 
-const baseUrl = SERVER_URL.replace(/\/[^/]*$/, "");
-const REFRESH_CHECK_URL = `${baseUrl}/refresh_check/${NODE_ID}`;
+if (!NODE_ID_RE.test(NODE_ID)) {
+  console.error(
+    "[配置错误] PROBE_NODE_ID 仅允许 1~64 位字母、数字、点(.)、下划线(_)和连字符(-)"
+  );
+  process.exit(1);
+}
+
+const NODE_NAME = (process.env.PROBE_NODE_NAME ?? "").trim() || NODE_ID;
+const REPORT_INTERVAL_SEC = Math.max(
+  Number.parseInt(process.env.PROBE_REPORT_INTERVAL_SEC ?? "5", 10) || 5,
+  1
+);
+const REFRESH_CHECK_INTERVAL_SEC = Math.max(
+  Number.parseInt(process.env.PROBE_REFRESH_CHECK_INTERVAL_SEC ?? "3", 10) || 3,
+  1
+);
 
 const ALLOW_HTTP = ["1", "true", "yes"].includes(
   (process.env.PROBE_ALLOW_HTTP ?? "").trim().toLowerCase()
 );
 
-if (!SERVER_URL.startsWith("https://") && !ALLOW_HTTP) {
+let parsedServerUrl: URL;
+try {
+  parsedServerUrl = new URL(SERVER_URL);
+} catch {
+  console.error("[配置错误] PROBE_SERVER_URL 不是有效的 URL");
+  process.exit(1);
+}
+
+if (parsedServerUrl.protocol !== "https:" && parsedServerUrl.protocol !== "http:") {
+  console.error("[配置错误] PROBE_SERVER_URL 仅支持 https:// 或 http:// 协议");
+  process.exit(1);
+}
+
+if (parsedServerUrl.protocol !== "https:" && !ALLOW_HTTP) {
   console.error(
     "[安全警告] SERVER_URL 不是 https:// 开头。\n" +
       "明文 HTTP 会导致 AUTH_TOKEN 和系统数据被中间人窃听/篡改。\n" +
@@ -36,6 +60,14 @@ if (!SERVER_URL.startsWith("https://") && !ALLOW_HTTP) {
   );
   process.exit(1);
 }
+
+const refreshUrl = new URL(parsedServerUrl.toString());
+refreshUrl.pathname =
+  parsedServerUrl.pathname.replace(/\/[^/]*$/, "") +
+  `/refresh_check/${encodeURIComponent(NODE_ID)}`;
+refreshUrl.search = "";
+refreshUrl.hash = "";
+const REFRESH_CHECK_URL = refreshUrl.toString();
 
 interface NetCounters {
   bytesSent: number;
@@ -170,7 +202,7 @@ async function reportOnce(
   };
 
   try {
-    const resp = await fetch(SERVER_URL, {
+    const resp = await fetch(parsedServerUrl.toString(), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

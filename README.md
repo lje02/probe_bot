@@ -50,8 +50,10 @@ cp .env.example .env
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
 | `PROBE_BOT_TOKEN` | Telegram Bot Token（留空则仅运行 HTTP 服务，不启用 Bot） | 空 |
-| `PROBE_CHAT_ID` | 接收报警推送的 Telegram Chat ID | 空 |
-| `PROBE_AUTH_TOKEN` | Agent 上报鉴权 Bearer Token（留空则跳过鉴权，生产环境强烈建议设置） | 空 |
+| `PROBE_CHAT_ID` | 接收报警推送及操作 Bot 命令的授权 Chat ID | 空 |
+| `PROBE_AUTH_TOKEN` | Agent 上报与 Web 状态查看鉴权 Token（未设置时上报接口拒绝所有请求） | 空 |
+| `PROBE_SERVER_HOST` | 自建 VPS 监听地址（默认仅监听本机回环 `127.0.0.1`；托管容器固定为 `0.0.0.0`） | `127.0.0.1` |
+| `PROBE_SERVER_PORT` | 自建 VPS 监听端口（托管容器固定为 `3000`） | `3000` |
 | `PROBE_CPU_THRESHOLD` | CPU 报警阈值（%） | `90` |
 | `PROBE_MEM_THRESHOLD` | 内存报警阈值（%） | `90` |
 | `PROBE_ALERT_RECOVER_MARGIN` | 报警恢复滞回余量（%） | `10` |
@@ -60,7 +62,7 @@ cp .env.example .env
 | `PROBE_CHECK_INTERVAL_SEC` | 后台巡检间隔（秒） | `15` |
 | `PROBE_FORCE_REFRESH_WAIT_SEC` | 点击主动刷新后的等待秒数 | `6` |
 
-> 说明：服务端已固定绑定 `0.0.0.0:3000` 以适配 AI Studio / 容器环境；如在自建环境中需要反向代理，请转发至 `127.0.0.1:3000`。
+> 安全说明：自建 VPS 部署时建议保持默认 `PROBE_SERVER_HOST=127.0.0.1`，仅通过 Nginx + HTTPS（或 WireGuard 内网 IP）对外提供访问，并对 `.env` 执行 `chmod 600 .env`。
 
 ### Agent 常用环境变量
 
@@ -96,13 +98,14 @@ git clone https://github.com/lje02/probe-bot.git
 cd probe-bot
 npm install
 npm run build
+chmod 600 .env
 ```
 
-直接启动：
+创建专用低权限系统用户（避免以 `root` 运行服务端）：
 
 ```bash
-npm start
-# 或开发模式：npm run dev
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin probe-bot
+sudo chown -R probe-bot:probe-bot /opt/probe-bot
 ```
 
 #### 使用 systemd 常驻运行服务端
@@ -115,10 +118,16 @@ After=network.target
 
 [Service]
 Type=simple
+User=probe-bot
+Group=probe-bot
 WorkingDirectory=/opt/probe-bot
 ExecStart=/usr/local/bin/node /opt/probe-bot/server.ts
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=20%

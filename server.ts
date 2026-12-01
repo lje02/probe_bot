@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import * as config from "./config.ts";
 
 // ---------------------------------------------------------------------------
@@ -59,6 +59,8 @@ const ALERT_STATE = new Map<string, AlertState>();
 const PENDING_REFRESH = new Set<string>();
 
 const NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_NODES = 1000;
+const MAX_CPU_CORES = 512;
 
 function nowSec(): number {
   return Date.now() / 1000;
@@ -75,6 +77,11 @@ function escapeHtml(text: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#x27;");
+}
+
+function redactSecret(text: string): string {
+  if (!config.BOT_TOKEN) return text;
+  return text.replaceAll(config.BOT_TOKEN, "[REDACTED]");
 }
 
 function requestRefresh(nodeId: string): void {
@@ -312,6 +319,11 @@ function resolveNode(identifier: string): [string | null, string | null] {
   return [matched[0], null];
 }
 
+function isAuthorizedChat(chatId: number | string): boolean {
+  if (!config.CHAT_ID) return false;
+  return String(chatId) === config.CHAT_ID;
+}
+
 // ---------------------------------------------------------------------------
 // Telegram Bot HTTP API client (active when PROBE_BOT_TOKEN is configured)
 // ---------------------------------------------------------------------------
@@ -325,10 +337,17 @@ async function tgCall(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(35_000),
   });
-  const data = (await resp.json()) as { ok: boolean; result?: unknown; description?: string };
+  const data = (await resp.json()) as {
+    ok: boolean;
+    result?: unknown;
+    description?: string;
+  };
   if (!data.ok) {
-    throw new Error(`Telegram API ${method} failed: ${data.description ?? resp.status}`);
+    throw new Error(
+      `Telegram API ${method} failed: ${data.description ?? resp.status}`
+    );
   }
   return data.result;
 }
@@ -372,13 +391,20 @@ async function sendAlert(text: string): Promise<void> {
       },
     });
   } catch (err) {
-    console.error("[probe_server] Failed to send Telegram alert:", err);
+    console.error(
+      "[probe_server] Failed to send Telegram alert:",
+      redactSecret(String(err))
+    );
   }
 }
 
 async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
   if (update.message?.text) {
     const chatId = update.message.chat.id;
+    if (!isAuthorizedChat(chatId)) {
+      return;
+    }
+
     const raw = update.message.text.trim();
     const parts = raw.split(/\s+/);
     const cmd = parts[0].split("@")[0].toLowerCase();
@@ -442,20 +468,28 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
         );
       }
     } catch (err) {
-      console.error("[probe_server] Error handling command:", err);
-      await replyMessage(chatId, "⚠️ 处理请求时出错，请稍后再试。").catch(() => {});
+      console.error(
+        "[probe_server] Error handling command:",
+        redactSecret(String(err))
+      );
+      await replyMessage(chatId, "⚠️ 处理请求时出错，请稍后再试。").catch(
+        () => {}
+      );
     }
     return;
   }
 
   if (update.callback_query) {
     const query = update.callback_query;
-    const data = query.data ?? "";
     const msg = query.message;
     await tgCall("answerCallbackQuery", { callback_query_id: query.id }).catch(
       () => {}
     );
-    if (!msg) return;
+    if (!msg || !isAuthorizedChat(msg.chat.id)) {
+      return;
+    }
+
+    const data = query.data ?? "";
     const chatId = msg.chat.id;
     const msgId = msg.message_id;
 
@@ -576,7 +610,10 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
         }
       }
     } catch (err) {
-      console.error("[probe_server] Error handling callback query:", err);
+      console.error(
+        "[probe_server] Error handling callback query:",
+        redactSecret(String(err))
+      );
     }
   }
 }
@@ -587,6 +624,12 @@ async function startTelegramPolling(): Promise<void> {
   if (!config.BOT_TOKEN) {
     console.log(
       "[probe_server] PROBE_BOT_TOKEN not configured — Telegram bot polling disabled; HTTP probe endpoints active."
+    );
+    return;
+  }
+  if (!config.CHAT_ID) {
+    console.warn(
+      "[probe_server] PROBE_CHAT_ID is empty — Telegram bot commands and alerts are disabled until PROBE_CHAT_ID is configured."
     );
     return;
   }
@@ -602,9 +645,14 @@ async function startTelegramPolling(): Promise<void> {
         { command: "help", description: "查看使用说明" },
       ],
     });
-    console.log("[probe_server] Telegram bot commands registered; starting polling.");
+    console.log(
+      "[probe_server] Telegram bot commands registered; starting polling."
+    );
   } catch (err) {
-    console.error("[probe_server] Failed to initialize Telegram bot:", err);
+    console.error(
+      "[probe_server] Failed to initialize Telegram bot:",
+      redactSecret(String(err))
+    );
     return;
   }
 
@@ -625,7 +673,10 @@ async function startTelegramPolling(): Promise<void> {
         }
       }
     } catch (err) {
-      console.error("[probe_server] Telegram polling error:", err);
+      console.error(
+        "[probe_server] Telegram polling error:",
+        redactSecret(String(err))
+      );
       await sleep(3000);
     }
   }
@@ -691,38 +742,45 @@ async function runMonitorCheck(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Auth & validation helpers
 // ---------------------------------------------------------------------------
+function sha256(value: string): Buffer {
+  return crypto.createHash("sha256").update(value, "utf8").digest();
+}
+
 function isAuthorized(authHeader: string | undefined): boolean {
-  if (!config.AUTH_TOKEN) {
-    return true;
+  if (!config.AUTH_TOKEN || !authHeader) {
+    return false;
   }
-  if (!authHeader) return false;
   const expected = `Bearer ${config.AUTH_TOKEN}`;
-  const a = Buffer.from(authHeader, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return crypto.timingSafeEqual(sha256(authHeader), sha256(expected));
 }
 
 function isFiniteNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+function isNonNegativeNumber(v: unknown): v is number {
+  return isFiniteNumber(v) && v >= 0;
+}
+
 function validateReportPayload(
   body: unknown
-): { ok: true; data: Omit<NodeRecord, "last_seen"> & { node_id: string } } | { ok: false; detail: string } {
-  if (!body || typeof body !== "object") {
+):
+  | { ok: true; data: Omit<NodeRecord, "last_seen"> & { node_id: string } }
+  | { ok: false; detail: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, detail: "Request body must be a JSON object" };
   }
   const obj = body as Record<string, unknown>;
   if (typeof obj.node_id !== "string" || !NODE_ID_RE.test(obj.node_id)) {
     return { ok: false, detail: "Invalid or missing node_id" };
   }
-  const name = typeof obj.name === "string" ? obj.name : "";
+  const rawName = typeof obj.name === "string" ? obj.name : "";
+  const name = rawName.replace(/[\r\n\t\x00-\x1f\x7f]/g, " ").trim();
   if (name.length > 64) {
     return { ok: false, detail: "name exceeds max length 64" };
   }
 
-  const requiredNums = [
+  const requiredNonNeg = [
     "cpu",
     "mem",
     "disk",
@@ -733,25 +791,39 @@ function validateReportPayload(
     "uptime",
   ] as const;
 
-  for (const field of requiredNums) {
-    if (!isFiniteNumber(obj[field])) {
-      return { ok: false, detail: `Invalid or missing numeric field: ${field}` };
+  for (const field of requiredNonNeg) {
+    if (!isNonNegativeNumber(obj[field])) {
+      return {
+        ok: false,
+        detail: `Invalid or missing non-negative numeric field: ${field}`,
+      };
     }
   }
 
   const cpuPerCoreRaw = obj.cpu_per_core ?? [];
   if (
     !Array.isArray(cpuPerCoreRaw) ||
-    !cpuPerCoreRaw.every((x) => isFiniteNumber(x))
+    cpuPerCoreRaw.length > MAX_CPU_CORES ||
+    !cpuPerCoreRaw.every((x) => isNonNegativeNumber(x))
   ) {
-    return { ok: false, detail: "cpu_per_core must be an array of numbers" };
+    return {
+      ok: false,
+      detail: `cpu_per_core must be an array of up to ${MAX_CPU_CORES} non-negative numbers`,
+    };
   }
 
   const load1 = obj.load1 === undefined ? 0 : obj.load1;
   const load5 = obj.load5 === undefined ? 0 : obj.load5;
   const load15 = obj.load15 === undefined ? 0 : obj.load15;
-  if (!isFiniteNumber(load1) || !isFiniteNumber(load5) || !isFiniteNumber(load15)) {
-    return { ok: false, detail: "load1, load5, load15 must be numbers" };
+  if (
+    !isNonNegativeNumber(load1) ||
+    !isNonNegativeNumber(load5) ||
+    !isNonNegativeNumber(load15)
+  ) {
+    return {
+      ok: false,
+      detail: "load1, load5, load15 must be non-negative numbers",
+    };
   }
 
   return {
@@ -779,30 +851,40 @@ function validateReportPayload(
 // Express app
 // ---------------------------------------------------------------------------
 const app = express();
-app.use(express.json());
+app.disable("x-powered-by");
+app.use(express.json({ limit: "64kb" }));
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 
 app.get("/health", (_req: Request, res: Response) => {
-  res.json({
-    ok: true,
-    nodes: NODES.size,
-    telegram_enabled: Boolean(config.BOT_TOKEN && config.CHAT_ID),
-  });
+  res.json({ ok: true });
 });
 
 app.get("/", (req: Request, res: Response) => {
-  const now = nowSec();
-  const nodesSummary = sortedNodeIds().map((id) => {
-    const n = NODES.get(id)!;
-    const online = now - n.last_seen < config.OFFLINE_THRESHOLD_SEC;
-    return {
-      node_id: id,
-      ...n,
-      online,
-      last_seen_ago_sec: Math.floor(now - n.last_seen),
-    };
-  });
+  const authorized = isAuthorized(req.header("authorization"));
+  const wantsJson = req.accepts(["html", "json"]) === "json";
 
-  if (req.accepts(["html", "json"]) === "json") {
+  if (wantsJson) {
+    if (!authorized) {
+      res.status(401).json({ detail: "invalid or unconfigured token" });
+      return;
+    }
+    const now = nowSec();
+    const nodesSummary = sortedNodeIds().map((id) => {
+      const n = NODES.get(id)!;
+      const online = now - n.last_seen < config.OFFLINE_THRESHOLD_SEC;
+      return {
+        node_id: id,
+        ...n,
+        online,
+        last_seen_ago_sec: Math.floor(now - n.last_seen),
+      };
+    });
     res.json({
       service: "probe-bot",
       nodes_count: NODES.size,
@@ -812,23 +894,28 @@ app.get("/", (req: Request, res: Response) => {
     return;
   }
 
-  const rowsHtml =
-    nodesSummary.length === 0
-      ? `<tr><td colspan="7">暂无节点上报数据 (Waiting for agent reports on POST /report)</td></tr>`
-      : nodesSummary
-          .map(
-            (n) => `<tr>
-              <td>${n.online ? "🟢 在线" : "🔴 离线"}</td>
-              <td>${escapeHtml(n.name)} (${escapeHtml(n.node_id)})</td>
-              <td>${n.cpu.toFixed(1)}%</td>
-              <td>${n.mem.toFixed(1)}%</td>
-              <td>${n.disk.toFixed(1)}%</td>
-              <td>⬆${fmtBytesPerSec(n.net_up)} / ⬇${fmtBytesPerSec(n.net_down)}</td>
-              <td>${n.last_seen_ago_sec}s ago</td>
-            </tr>`
-          )
-          .join("");
+  if (!config.AUTH_TOKEN) {
+    res.type("html").send(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Probe Bot Server</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    code { background: #f3f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>🛰 探针机器人服务端 (Probe Bot)</h1>
+  <p>服务已启动，当前未配置 <code>PROBE_AUTH_TOKEN</code>。请在环境变量或 <code>.env</code> 中设置 <code>PROBE_AUTH_TOKEN</code> 后再接收 Agent 上报或查看节点数据。</p>
+  <p>API 端点: <code>POST /report</code> · <code>GET /refresh_check/:node_id</code> · <code>GET /health</code></p>
+</body>
+</html>`);
+    return;
+  }
 
+  // When PROBE_AUTH_TOKEN is configured, never expose node data without token verification.
   res.type("html").send(`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -837,22 +924,98 @@ app.get("/", (req: Request, res: Response) => {
   <title>Probe Bot Server</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    form { display: flex; gap: 0.5rem; margin: 1rem 0; flex-wrap: wrap; }
+    input { padding: 0.45rem 0.65rem; border: 1px solid #d1d5db; border-radius: 4px; min-width: 240px; }
+    button { padding: 0.45rem 0.9rem; border: 1px solid #1f2937; background: #1f2937; color: #fff; border-radius: 4px; cursor: pointer; }
     table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
     th, td { border: 1px solid #d1d5db; padding: 0.5rem 0.75rem; text-align: left; font-size: 0.9rem; }
     th { background: #f3f4f6; }
     code { background: #f3f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; }
+    .hidden { display: none; }
+    .err { color: #b91c1c; }
   </style>
 </head>
 <body>
   <h1>🛰 探针机器人服务端 (Probe Bot)</h1>
-  <p>在线节点: <strong>${nodesSummary.filter((n) => n.online).length}/${nodesSummary.length}</strong> · Telegram Bot: <strong>${config.BOT_TOKEN ? "已启用" : "未配置 (PROBE_BOT_TOKEN)"}</strong></p>
   <p>API 端点: <code>POST /report</code> · <code>GET /refresh_check/:node_id</code> · <code>GET /health</code></p>
-  <table>
+  <form id="authForm">
+    <input id="tokenInput" type="password" placeholder="输入 PROBE_AUTH_TOKEN 查看实时节点" required />
+    <button type="submit">验证并查看</button>
+  </form>
+  <p id="statusMsg"></p>
+  <table id="nodesTable" class="hidden">
     <thead>
       <tr><th>状态</th><th>节点</th><th>CPU</th><th>内存</th><th>磁盘</th><th>网络速率</th><th>最后上报</th></tr>
     </thead>
-    <tbody>${rowsHtml}</tbody>
+    <tbody id="nodesBody"></tbody>
   </table>
+  <script>
+    const form = document.getElementById("authForm");
+    const tokenInput = document.getElementById("tokenInput");
+    const statusMsg = document.getElementById("statusMsg");
+    const table = document.getElementById("nodesTable");
+    const tbody = document.getElementById("nodesBody");
+    let memToken = "";
+
+    function fmtRate(v) {
+      if (v > 1048576) return (v / 1048576).toFixed(1) + "MB/s";
+      if (v > 1024) return (v / 1024).toFixed(1) + "KB/s";
+      return v.toFixed(0) + "B/s";
+    }
+
+    async function loadStatus() {
+      const resp = await fetch("/", {
+        headers: {
+          "Accept": "application/json",
+          "Authorization": "Bearer " + memToken
+        }
+      });
+      if (!resp.ok) {
+        statusMsg.className = "err";
+        statusMsg.textContent = "鉴权失败 (HTTP " + resp.status + ")";
+        table.classList.add("hidden");
+        return;
+      }
+      const data = await resp.json();
+      statusMsg.className = "";
+      statusMsg.textContent = "在线节点: " + data.online_count + "/" + data.nodes_count;
+      tbody.replaceChildren();
+      if (!data.nodes || data.nodes.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.textContent = "暂无节点上报数据";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        for (const n of data.nodes) {
+          const tr = document.createElement("tr");
+          const cells = [
+            n.online ? "🟢 在线" : "🔴 离线",
+            n.name + " (" + n.node_id + ")",
+            n.cpu.toFixed(1) + "%",
+            n.mem.toFixed(1) + "%",
+            n.disk.toFixed(1) + "%",
+            "⬆" + fmtRate(n.net_up) + " / ⬇" + fmtRate(n.net_down),
+            n.last_seen_ago_sec + "s ago"
+          ];
+          for (const c of cells) {
+            const td = document.createElement("td");
+            td.textContent = c;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+      }
+      table.classList.remove("hidden");
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      memToken = tokenInput.value;
+      await loadStatus();
+    });
+  </script>
 </body>
 </html>`);
 });
@@ -870,6 +1033,11 @@ app.post("/report", (req: Request, res: Response) => {
   }
 
   const { node_id, ...rest } = parsed.data;
+  if (!NODES.has(node_id) && NODES.size >= MAX_NODES) {
+    res.status(507).json({ detail: "node limit reached" });
+    return;
+  }
+
   NODES.set(node_id, {
     ...rest,
     last_seen: nowSec(),
@@ -900,7 +1068,7 @@ app.get("/refresh_check/:node_id", (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 if (!config.AUTH_TOKEN) {
   console.warn(
-    "[probe_server] WARNING: PROBE_AUTH_TOKEN is empty; /report and /refresh_check are running without Bearer token enforcement."
+    "[probe_server] WARNING: PROBE_AUTH_TOKEN is empty; /report and /refresh_check will reject all requests (401) until PROBE_AUTH_TOKEN is configured."
   );
 }
 
