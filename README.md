@@ -35,9 +35,9 @@ sudo apt install git-all
 ## 进入相关目录(可自定）
 cd /opt
 ## 克隆仓库
-git clone https://github.com/lje02/remove.git
+git clone https://github.com/lje02/probe_bot.git
 ## 进入仓库目录
-cd /opt/remove
+cd probe_bot
 ## 运行安装脚本
 sudo bash setup.sh
 ## 一键安装配置与 Node 安全更新脚本 (`setup.sh`)
@@ -123,8 +123,8 @@ cp .env.example .env
 推荐使用一键脚本安装：
 
 ```bash
-git clone https://github.com/lje02/remove.git
-cd probe-bot
+git clone https://github.com/lje02/probe_bot.git
+cd probe_bot
 sudo bash setup.sh server
 ```
 
